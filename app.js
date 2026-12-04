@@ -64,7 +64,7 @@ const COGNIGY_WEBCHAT_TOKEN =
 const COGNIGY_WEBCHAT_DEMO_URL =
   "https://webchat-trial.cognigy.ai/v3/feeea64b0aa84737999be63fde73084d1eca1163b2ae64fe9932de36740f332a";
 const COGNIGY_WEBRTC_ENDPOINT =
-  "wss://endpoint-trial.cognigy.ai/1fac099128f1b169d3122de314ae8046fa8fca75b37dfb26e3f613da87c0285c/voiceGateway";
+  "https://endpoint-trial.cognigy.ai/1fac099128f1b169d3122de314ae8046fa8fca75b37dfb26e3f613da87c0285c";
 const COGNIGY_WEBRTC_FALLBACK_URL =
   "https://static-trial.cognigy.ai/webrtc/?token=1fac099128f1b169d3122de314ae8046fa8fca75b37dfb26e3f613da87c0285c";
 
@@ -76,8 +76,9 @@ function cleanBotText(raw) {
   if (!raw) return "";
   return String(raw)
     .replace(/<[^>]+>/g, " ")
-    .replace(/[^\S\r\n]{2,}/g, " ")
-    .replace(/\r?\n{3,}/g, "\n\n")
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
@@ -90,64 +91,135 @@ function escapeHtml(str) {
 }
 
 function formatSimpleMarkdown(str) {
-  const lines = String(str || "").split(/\r?\n/);
-  const out = [];
-  let inList = false;
+  // Normalize prose glued onto the start or end of a Markdown table row
+  let normalized = String(str || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/([^\n|])\s+(\|[^\n]+\|\s*\n\s*\|[\s:|-]+\|)/g, "$1\n$2");
 
-  const formatInline = (line) => {
-    const placeholders = [];
-    const withLinkTokens = String(line || "").replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-      (_m, label, url) => {
-        const idx = placeholders.length;
-        const safeUrl = escapeHtml(url);
-        const safeLabel = escapeHtml(label);
-        const isXApp = /static-trial\.cognigy\.ai/i.test(url);
-        const cls = isXApp ? "jana-xapp-btn" : "jana-md-link";
-        placeholders.push(
-          `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="${cls}">${safeLabel} ↗</a>`
-        );
-        return `@@LINK_${idx}@@`;
-      }
-    );
+  const rawLines = normalized.split("\n");
+  const lines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const ln = rawLines[i];
+    // Split trailing prose glued after the final closing pipe of a table row
+    if (/^\s*\|.+\|\s+[^|\s][^|]*$/.test(ln)) {
+      const lastPipe = ln.lastIndexOf("|");
+      lines.push(ln.slice(0, lastPipe + 1));
+      lines.push(ln.slice(lastPipe + 1).trim());
+      continue;
+    }
+    lines.push(ln);
+  }
 
-    return escapeHtml(withLinkTokens)
+  const formatInline = (text) =>
+    escapeHtml(text)
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="jana-md-link">$1 ↗</a>')
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/(https?:\/\/[^\s<)]+)/g, (url) => {
-        const isXApp = /static-trial\.cognigy\.ai/i.test(url);
-        if (isXApp) {
-          return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="jana-xapp-btn">Formular öffnen ↗</a>`;
-        }
-        return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="jana-md-link">${url}</a>`;
-      })
-      .replace(/@@LINK_(\d+)@@/g, (_m, i) => placeholders[Number(i)] || "");
+      .replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>")
+      .replace(/`([^`]+)`/g, '<code class="jana-md-code">$1</code>')
+      .replace(
+        /(^|[\s(])(https?:\/\/[^\s<)]+)/g,
+        '$1<a href="$2" target="_blank" rel="noopener noreferrer" class="jana-xapp-btn">Formular öffnen ↗</a>'
+      );
+
+  const isTableSep = (ln) => /^\s*\|?[\s:-]+\|[\s:|-]+\|?\s*$/.test(ln);
+  const splitCells = (ln) =>
+    ln
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+
+  const out = [];
+  let listTag = null;
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
+    }
   };
 
-  for (const rawLine of lines) {
-    const bullet = rawLine.match(/^\s*(?:[-*•]|\d+\.)\s+(.+)$/);
-    if (bullet) {
-      if (!inList) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    // Markdown Table
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      closeList();
+      const headers = splitCells(line);
+      const sepCells = splitCells(lines[i + 1]);
+      const aligns = sepCells.map((s) => {
+        if (/^:-+:$/.test(s)) return "center";
+        if (/^-+:$/.test(s)) return "right";
+        return "left";
+      });
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().includes("|") && !isTableSep(lines[i])) {
+        rows.push(splitCells(lines[i]));
+        i++;
+      }
+      i--; // step back for outer loop increment
+
+      const thHtml = headers
+        .map((h, idx) => `<th style="text-align:${aligns[idx] || "left"}">${formatInline(h)}</th>`)
+        .join("");
+      const tbHtml = rows
+        .map(
+          (r) =>
+            "<tr>" +
+            headers
+              .map((_, idx) => `<td style="text-align:${aligns[idx] || "left"}">${formatInline(r[idx] || "")}</td>`)
+              .join("") +
+            "</tr>"
+        )
+        .join("");
+      out.push(
+        `<div class="jana-md-table-wrap"><table class="jana-md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`
+      );
+      continue;
+    }
+
+    // Headings
+    const heading = line.match(/^\s*#{1,4}\s+(.+)$/);
+    if (heading) {
+      closeList();
+      out.push(`<h4 class="jana-md-heading">${formatInline(heading[1])}</h4>`);
+      continue;
+    }
+
+    // Unordered list
+    const ulMatch = line.match(/^\s*[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (listTag !== "ul") {
+        closeList();
         out.push('<ul class="jana-md-list">');
-        inList = true;
+        listTag = "ul";
       }
-      out.push(`<li>${formatInline(bullet[1])}</li>`);
-    } else {
-      if (inList) {
-        out.push("</ul>");
-        inList = false;
+      out.push(`<li>${formatInline(ulMatch[1])}</li>`);
+      continue;
+    }
+
+    // Ordered list
+    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (listTag !== "ol") {
+        closeList();
+        out.push('<ol class="jana-md-list">');
+        listTag = "ol";
       }
-      if (rawLine.trim()) {
-        out.push(formatInline(rawLine));
-      } else if (out.length > 0 && out[out.length - 1] !== "<br>") {
-        out.push("<br>");
-      }
+      out.push(`<li>${formatInline(olMatch[1])}</li>`);
+      continue;
+    }
+
+    closeList();
+    if (trimmed) {
+      out.push(`<p class="jana-md-p">${formatInline(trimmed)}</p>`);
     }
   }
-  if (inList) out.push("</ul>");
-  return out
-    .join("<br>")
-    .replace(/(<br>)+<ul/g, "<ul")
-    .replace(/<\/ul>(<br>)+/g, "</ul><br>");
+
+  closeList();
+  return out.join("");
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -228,6 +300,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!xappModal || !xappIframe) return;
     xappModal.hidden = true;
     xappIframe.src = "about:blank";
+    if (faqSideContentEl) faqSideContentEl.hidden = true;
     if (drawer) drawer.classList.remove("is-xapp-open");
   }
 
@@ -260,22 +333,23 @@ document.addEventListener("DOMContentLoaded", () => {
       turnFlushTimer = null;
     }
     if (turnTextParts.length === 0) return;
-    let combined = "";
-    for (const part of turnTextParts) {
-      if (!combined) {
-        combined = part;
-      } else if (/^\s*(?:[-*•]|\d+\.)\s+/.test(part) || /:\s*$/.test(combined)) {
-        combined += "\n" + part;
-      } else {
-        combined += " " + part;
-      }
-    }
-    combined = combined.replace(/[^\S\r\n]+([.,!?])/g, "$1").trim();
+    const combined = turnTextParts
+      .reduce((acc, part) => {
+        if (!acc) return part;
+        const needsNewline =
+          /^(\s*[|#*•-]|\s*\d+\.)/.test(part) || /\|\s*$/.test(acc);
+        return acc + (needsNewline ? "\n" : " ") + part;
+      }, "")
+      .replace(/[ \t]+([.,!?])/g, "$1")
+      .trim();
     const qrs = turnQuickReplies.slice();
     turnTextParts = [];
     turnQuickReplies = [];
     if (combined) {
       appendChatMessage("bot", combined, qrs);
+      if (typeof window.__a11ySpeak === "function") {
+        window.__a11ySpeak(combined);
+      }
     }
   }
 
@@ -342,12 +416,11 @@ document.addEventListener("DOMContentLoaded", () => {
     const imgHtml = meta.imageUrl
       ? `<img src="${escapeHtml(meta.imageUrl)}" alt="${escapeHtml(meta.title || "DHL")}" class="jana-meta-img" loading="lazy" />`
       : "";
-    const isXAppUrl = meta.url && /static-trial\.cognigy\.ai/i.test(meta.url);
     const linkHtml = meta.url
       ? `<a href="${escapeHtml(meta.url)}" target="_blank" rel="noopener noreferrer" class="jana-xapp-btn">${escapeHtml(meta.ctaLabel || "Mehr auf DHL.de erfahren ↗")}</a>`
       : "";
     row.innerHTML = `
-      <img src="./images/marie-avatar.jpg" alt="Marie" class="jana-msg-avatar" />
+      <img src="./images/jana-avatar.jpg" alt="Jana" class="jana-msg-avatar" />
       <div class="jana-meta-card">
         ${imgHtml}
         <div class="jana-meta-body">
@@ -360,42 +433,13 @@ document.addEventListener("DOMContentLoaded", () => {
     `;
     chatMessagesEl.appendChild(row);
     const btn = row.querySelector(".jana-xapp-btn");
-    if (btn && meta.url && isXAppUrl) {
+    if (btn && meta.url) {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
-        openLiveFlowModal(meta.url, meta.title || "DHL Service-Information");
+        openLiveFlowModal(meta.url);
       });
     }
     chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
-  }
-
-  function showWebrtcMetadataCard(meta) {
-    if (!mountEl || !meta || (!meta.url && !meta.title)) return;
-    let panel = document.getElementById("janaWebrtcMetaPanel");
-    if (!panel) {
-      panel = document.createElement("div");
-      panel.id = "janaWebrtcMetaPanel";
-      panel.className = "jana-webrtc-meta-panel";
-      mountEl.appendChild(panel);
-    }
-    const imgHtml = meta.imageUrl
-      ? `<img src="${escapeHtml(meta.imageUrl)}" alt="${escapeHtml(meta.title || "DHL")}" class="jana-meta-img" loading="lazy" />`
-      : "";
-    const linkHtml = meta.url
-      ? `<a href="${escapeHtml(meta.url)}" target="_blank" rel="noopener noreferrer" class="jana-xapp-btn">${escapeHtml(meta.ctaLabel || "Mehr auf DHL.de erfahren ↗")}</a>`
-      : "";
-    panel.innerHTML = `
-      <div class="jana-meta-card">
-        ${imgHtml}
-        <div class="jana-meta-body">
-          <span class="jana-meta-kicker">DHL SERVICE-INFO</span>
-          <h4>${escapeHtml(meta.title || "DHL Information")}</h4>
-          ${meta.description ? `<p>${escapeHtml(meta.description)}</p>` : ""}
-          ${linkHtml}
-        </div>
-      </div>
-    `;
-    panel.hidden = false;
   }
 
   function setTyping(visible) {
@@ -465,9 +509,6 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (cleaned) {
-        if (turnTextParts.length > 0 && /^Grüß Sie,\s*mein Name ist Agathe\b/i.test(cleaned)) {
-          flushTurnBubble();
-        }
         turnTextParts.push(cleaned);
         if (quickReplies.length > 0) {
           turnQuickReplies = turnQuickReplies.concat(quickReplies);
@@ -1082,4 +1123,171 @@ document.addEventListener("DOMContentLoaded", () => {
   calcWeight.addEventListener("change", updateCalc);
   calcCountry.addEventListener("change", updateCalc);
   calcBuyBtn.addEventListener("click", openJanaWidget);
+
+  // =========================================================================
+  // WCAG 2.1 AA BARRIEREFREIHEIT CONTROLLER
+  // =========================================================================
+  const a11yToggleBtn = document.getElementById("a11yToggleBtn");
+  const a11yPanel = document.getElementById("a11yPanel");
+  const a11yCloseBtn = document.getElementById("a11yCloseBtn");
+  const a11yFontDec = document.getElementById("a11yFontDec");
+  const a11yFontInc = document.getElementById("a11yFontInc");
+  const a11yFontVal = document.getElementById("a11yFontVal");
+  const a11yResetBtn = document.getElementById("a11yResetBtn");
+  const a11yLive = document.getElementById("a11yLiveRegion");
+  const A11Y_KEY = "dhl_wcag_prefs_v1";
+
+  const a11yState = { font: 0, contrast: false, readable: false, focus: false, motion: false, tts: false };
+  try {
+    const saved = JSON.parse(localStorage.getItem(A11Y_KEY) || "null");
+    if (saved && typeof saved === "object") Object.assign(a11yState, saved);
+  } catch {}
+
+  function announceA11y(msg) {
+    if (!a11yLive) return;
+    a11yLive.textContent = "";
+    setTimeout(() => { a11yLive.textContent = msg; }, 30);
+  }
+
+  function applyA11yState() {
+    const root = document.documentElement;
+    root.classList.toggle("a11y-font-lg", a11yState.font === 1);
+    root.classList.toggle("a11y-font-xl", a11yState.font === 2);
+    root.classList.toggle("a11y-contrast", Boolean(a11yState.contrast));
+    root.classList.toggle("a11y-readable", Boolean(a11yState.readable));
+    root.classList.toggle("a11y-focus", Boolean(a11yState.focus));
+    root.classList.toggle("a11y-motion", Boolean(a11yState.motion));
+
+    if (a11yFontVal) {
+      a11yFontVal.textContent = a11yState.font === 2 ? "130%" : a11yState.font === 1 ? "115%" : "100%";
+    }
+    document.querySelectorAll("[data-a11y-toggle]").forEach((btn) => {
+      const key = btn.dataset.a11yToggle;
+      btn.setAttribute("aria-pressed", String(Boolean(a11yState[key])));
+    });
+    try { localStorage.setItem(A11Y_KEY, JSON.stringify(a11yState)); } catch {}
+  }
+
+  let preferredGermanVoice = null;
+  function pickBestGermanVoice() {
+    if (!("speechSynthesis" in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const deVoices = voices.filter((v) => /^de(-|_|$)/i.test(v.lang || ""));
+    if (!deVoices.length) return null;
+
+    const priorities = [
+      /katja.*natural/i,
+      /amala.*natural/i,
+      /seraphina.*natural/i,
+      /tanja.*natural/i,
+      /online\s*\(natural\)/i,
+      /natural/i,
+      /google\s+deutsch/i,
+      /anna|helena|petra|vicki|katja/i,
+    ];
+    for (const rx of priorities) {
+      const hit = deVoices.find((v) => rx.test(v.name || ""));
+      if (hit) return hit;
+    }
+    return deVoices.find((v) => /de-de/i.test(v.lang || "")) || deVoices[0];
+  }
+
+  if ("speechSynthesis" in window) {
+    preferredGermanVoice = pickBestGermanVoice();
+    window.speechSynthesis.addEventListener("voiceschanged", () => {
+      preferredGermanVoice = pickBestGermanVoice();
+    });
+  }
+
+  window.__a11ySpeak = (text) => {
+    if (!a11yState.tts || !("speechSynthesis" in window) || !text) return;
+    try {
+      window.speechSynthesis.cancel();
+      const plain = String(text)
+        .replace(/https?:\/\/[^\s)]+/g, "")
+        .replace(/\|[\s:|-]+\|/g, " ")
+        .replace(/[*#|`[\]()]/g, " ")
+        .replace(/€/g, " Euro ")
+        .replace(/×/g, " mal ")
+        .replace(/\bmax\./gi, "maximal")
+        .replace(/\bcm\b/gi, "Zentimeter")
+        .replace(/\bkg\b/gi, "Kilogramm")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!plain) return;
+      const u = new SpeechSynthesisUtterance(plain);
+      const voice = preferredGermanVoice || pickBestGermanVoice();
+      if (voice) {
+        u.voice = voice;
+        u.lang = voice.lang || "de-DE";
+      } else {
+        u.lang = "de-DE";
+      }
+      u.rate = 1.04;
+      u.pitch = 1.0;
+      window.speechSynthesis.speak(u);
+    } catch {}
+  };
+
+  function toggleA11yPanel(forceOpen) {
+    if (!a11yPanel || !a11yToggleBtn) return;
+    const willOpen = typeof forceOpen === "boolean" ? forceOpen : a11yPanel.hidden;
+    a11yPanel.hidden = !willOpen;
+    a11yToggleBtn.setAttribute("aria-expanded", String(willOpen));
+    if (willOpen) {
+      a11yCloseBtn && a11yCloseBtn.focus();
+    } else {
+      a11yToggleBtn.focus();
+    }
+  }
+
+  if (a11yToggleBtn) a11yToggleBtn.addEventListener("click", () => toggleA11yPanel());
+  if (a11yCloseBtn) a11yCloseBtn.addEventListener("click", () => toggleA11yPanel(false));
+  document.querySelectorAll("[data-open-a11y]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      toggleA11yPanel(true);
+    });
+  });
+
+  if (a11yFontInc) {
+    a11yFontInc.addEventListener("click", () => {
+      a11yState.font = Math.min(2, a11yState.font + 1);
+      applyA11yState();
+      announceA11y("Schriftgröße auf " + (a11yFontVal ? a11yFontVal.textContent : "") + " eingestellt.");
+    });
+  }
+  if (a11yFontDec) {
+    a11yFontDec.addEventListener("click", () => {
+      a11yState.font = Math.max(0, a11yState.font - 1);
+      applyA11yState();
+      announceA11y("Schriftgröße auf " + (a11yFontVal ? a11yFontVal.textContent : "") + " eingestellt.");
+    });
+  }
+
+  document.querySelectorAll("[data-a11y-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.a11yToggle;
+      a11yState[key] = !a11yState[key];
+      applyA11yState();
+      announceA11y(key + (a11yState[key] ? " aktiviert." : " deaktiviert."));
+    });
+  });
+
+  if (a11yResetBtn) {
+    a11yResetBtn.addEventListener("click", () => {
+      Object.assign(a11yState, { font: 0, contrast: false, readable: false, focus: false, motion: false, tts: false });
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      applyA11yState();
+      announceA11y("Alle Barrierefreiheit-Einstellungen wurden zurückgesetzt.");
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && a11yPanel && !a11yPanel.hidden) {
+      toggleA11yPanel(false);
+    }
+  });
+
+  applyA11yState();
 });
