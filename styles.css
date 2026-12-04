@@ -2529,6 +2529,11 @@ body {
   background: #ffffff;
 }
 
+.jana-xapp-iframe[hidden],
+.jana-faq-side[hidden] {
+  display: none !important;
+}
+
 .jana-xapp-iframe {
   width: 100%;
   height: 100%;
