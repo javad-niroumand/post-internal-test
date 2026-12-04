@@ -327,30 +327,132 @@ document.addEventListener("DOMContentLoaded", () => {
   const chatUserId = createSessionId("dhl-user");
   const chatSessionId = createSessionId("dhl-chat");
 
-  function flushTurnBubble() {
-    if (turnFlushTimer) {
-      clearTimeout(turnFlushTimer);
-      turnFlushTimer = null;
+  let activeStream = null;
+
+  function appendStreamChunk(chunkText, quickReplies) {
+    if (!chatMessagesEl || !chunkText) return;
+    const isAgatheHandover =
+      activeStream && /^Grüß Sie,\s*mein Name ist Agathe\b/i.test(chunkText);
+    if (isAgatheHandover) {
+      finalizeActiveStream(true);
     }
-    if (turnTextParts.length === 0) return;
-    const combined = turnTextParts
-      .reduce((acc, part) => {
-        if (!acc) return part;
-        const needsNewline =
-          /^(\s*[|#*•-]|\s*\d+\.)/.test(part) || /\|\s*$/.test(acc);
-        return acc + (needsNewline ? "\n" : " ") + part;
-      }, "")
+
+    if (!activeStream) {
+      const row = document.createElement("div");
+      row.className = "jana-msg-row is-bot";
+      row.innerHTML = `
+        <img src="./images/marie-avatar.jpg" alt="Marie" class="jana-msg-avatar" />
+        <div class="jana-bubble"></div>
+      `;
+      chatMessagesEl.appendChild(row);
+      const bubbleEl = row.querySelector(".jana-bubble");
+      const tokens = String(chunkText).split(/(\s+)/).filter(Boolean);
+      activeStream = {
+        row,
+        bubbleEl,
+        fullText: chunkText,
+        tokens,
+        idx: 0,
+        built: "",
+        timer: null,
+        quickReplies: Array.isArray(quickReplies) ? quickReplies.slice() : [],
+        finalized: false,
+      };
+      tickActiveStream();
+      return;
+    }
+
+    const prev = activeStream.fullText;
+    const sep =
+      /^(\s*[|#*•-]|\s*\d+\.)/.test(chunkText) || /\|\s*$/.test(prev) || /:\s*$/.test(prev)
+        ? "\n"
+        : " ";
+    activeStream.fullText = (prev + sep + chunkText)
       .replace(/[ \t]+([.,!?])/g, "$1")
       .trim();
-    const qrs = turnQuickReplies.slice();
-    turnTextParts = [];
-    turnQuickReplies = [];
-    if (combined) {
-      appendChatMessage("bot", combined, qrs);
-      if (typeof window.__a11ySpeak === "function") {
-        window.__a11ySpeak(combined);
-      }
+    const newTokens = (sep + chunkText).split(/(\s+)/).filter(Boolean);
+    activeStream.tokens.push(...newTokens);
+    if (Array.isArray(quickReplies) && quickReplies.length > 0) {
+      activeStream.quickReplies.push(...quickReplies);
     }
+    if (!activeStream.timer) {
+      tickActiveStream();
+    }
+  }
+
+  function finishActiveStream(stream) {
+    if (!stream) return;
+    if (stream.timer) {
+      clearTimeout(stream.timer);
+      stream.timer = null;
+    }
+    stream.bubbleEl.innerHTML = formatSimpleMarkdown(stream.fullText);
+    stream.row.querySelectorAll("a.jana-xapp-btn").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        const href = link.getAttribute("href");
+        if (href) {
+          e.preventDefault();
+          openLiveFlowModal(href, "DHL Schadensmeldung & Foto-Upload");
+        }
+      });
+    });
+    if (stream.quickReplies.length > 0) {
+      const qrWrap = document.createElement("div");
+      qrWrap.className = "jana-msg-quick-replies";
+      stream.quickReplies.forEach((qr) => {
+        const title = qr.title || qr.text || qr.payload;
+        const payload = qr.payload || title;
+        if (!title) return;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "jana-qr-btn";
+        btn.textContent = title;
+        btn.addEventListener("click", () => {
+          qrWrap.remove();
+          sendChatMessage(title, payload);
+        });
+        qrWrap.appendChild(btn);
+      });
+      chatMessagesEl.appendChild(qrWrap);
+    }
+    if (typeof window.__a11ySpeak === "function") {
+      window.__a11ySpeak(stream.fullText);
+    }
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+    if (activeStream === stream) {
+      activeStream = null;
+    }
+  }
+
+  function tickActiveStream() {
+    const stream = activeStream;
+    if (!stream) return;
+    if (stream.idx >= stream.tokens.length) {
+      stream.timer = null;
+      if (stream.finalized) {
+        finishActiveStream(stream);
+      }
+      return;
+    }
+    stream.built += stream.tokens[stream.idx++];
+    if (stream.idx < stream.tokens.length && /^\s+$/.test(stream.tokens[stream.idx])) {
+      stream.built += stream.tokens[stream.idx++];
+    }
+    stream.bubbleEl.innerHTML = formatSimpleMarkdown(stream.built);
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+    stream.timer = setTimeout(tickActiveStream, 55);
+  }
+
+  function finalizeActiveStream(immediate) {
+    if (!activeStream) return;
+    activeStream.finalized = true;
+    if (immediate || (!activeStream.timer && activeStream.idx >= activeStream.tokens.length)) {
+      finishActiveStream(activeStream);
+    }
+  }
+
+  function flushTurnBubble() {
+    finalizeActiveStream(false);
   }
 
   function setStatus(text, isLive) {
@@ -538,12 +640,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (cleaned) {
-        turnTextParts.push(cleaned);
-        if (quickReplies.length > 0) {
-          turnQuickReplies = turnQuickReplies.concat(quickReplies);
-        }
-        if (turnFlushTimer) clearTimeout(turnFlushTimer);
-        turnFlushTimer = setTimeout(flushTurnBubble, 250);
+        appendStreamChunk(cleaned, quickReplies);
       }
 
       const dhlMeta = data && data.data && data.data.dhlMetadata;
@@ -567,7 +664,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const xappData = data && data.data && data.data._cognigy && data.data._cognigy._app;
       if (xappData && xappData.url && (!dhlMeta || !dhlMeta.url)) {
-        const isClaim = cleaned && /schaden|formular|foto/i.test(cleaned);
+        const streamText = (activeStream && activeStream.fullText) || cleaned || "";
+        const isClaim = /schaden|formular|foto/i.test(streamText);
         openLiveFlowModal(
           xappData.url,
           isClaim ? "DHL Schadensmeldung & Foto-Upload" : "DHL Live-Sendungsverfolgung"
