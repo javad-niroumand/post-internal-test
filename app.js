@@ -367,12 +367,31 @@ document.addEventListener("DOMContentLoaded", () => {
     const row = document.createElement("div");
     row.className = "jana-msg-row " + (sender === "user" ? "is-user" : "is-bot");
 
-    if (sender === "bot") {
-      row.innerHTML = `
-        <img src="./images/marie-avatar.jpg" alt="Marie" class="jana-msg-avatar" />
-        <div class="jana-bubble">${formatSimpleMarkdown(text)}</div>
-      `;
-      row.querySelectorAll("a.jana-xapp-btn").forEach((link) => {
+    const appendQuickReplies = () => {
+      if (Array.isArray(quickReplies) && quickReplies.length > 0) {
+        const qrWrap = document.createElement("div");
+        qrWrap.className = "jana-msg-quick-replies";
+        quickReplies.forEach((qr) => {
+          const title = qr.title || qr.text || qr.payload;
+          const payload = qr.payload || title;
+          if (!title) return;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "jana-qr-btn";
+          btn.textContent = title;
+          btn.addEventListener("click", () => {
+            qrWrap.remove();
+            sendChatMessage(title, payload);
+          });
+          qrWrap.appendChild(btn);
+        });
+        chatMessagesEl.appendChild(qrWrap);
+      }
+      chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+    };
+
+    const bindXAppLinks = (container) => {
+      container.querySelectorAll("a.jana-xapp-btn").forEach((link) => {
         link.addEventListener("click", (e) => {
           const href = link.getAttribute("href");
           if (href) {
@@ -381,32 +400,42 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         });
       });
-    } else {
-      row.innerHTML = `<div class="jana-bubble">${escapeHtml(text)}</div>`;
+    };
+
+    if (sender === "bot") {
+      row.innerHTML = `
+        <img src="./images/marie-avatar.jpg" alt="Marie" class="jana-msg-avatar" />
+        <div class="jana-bubble"></div>
+      `;
+      chatMessagesEl.appendChild(row);
+      const bubbleEl = row.querySelector(".jana-bubble");
+      const tokens = String(text).split(/(\s+)/).filter(Boolean);
+      let idx = 0;
+      let built = "";
+      const STREAM_WORD_MS = 55;
+
+      const step = () => {
+        if (idx >= tokens.length) {
+          bubbleEl.innerHTML = formatSimpleMarkdown(text);
+          bindXAppLinks(row);
+          appendQuickReplies();
+          return;
+        }
+        built += tokens[idx++];
+        if (idx < tokens.length && /^\s+$/.test(tokens[idx])) {
+          built += tokens[idx++];
+        }
+        bubbleEl.innerHTML = formatSimpleMarkdown(built);
+        chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+        setTimeout(step, STREAM_WORD_MS);
+      };
+      step();
+      return;
     }
+
+    row.innerHTML = `<div class="jana-bubble">${escapeHtml(text)}</div>`;
     chatMessagesEl.appendChild(row);
-
-    if (Array.isArray(quickReplies) && quickReplies.length > 0) {
-      const qrWrap = document.createElement("div");
-      qrWrap.className = "jana-msg-quick-replies";
-      quickReplies.forEach((qr) => {
-        const title = qr.title || qr.text || qr.payload;
-        const payload = qr.payload || title;
-        if (!title) return;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "jana-qr-btn";
-        btn.textContent = title;
-        btn.addEventListener("click", () => {
-          qrWrap.remove();
-          sendChatMessage(title, payload);
-        });
-        qrWrap.appendChild(btn);
-      });
-      chatMessagesEl.appendChild(qrWrap);
-    }
-
-    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+    appendQuickReplies();
   }
 
   function appendMetadataCard(meta) {
@@ -514,7 +543,7 @@ document.addEventListener("DOMContentLoaded", () => {
           turnQuickReplies = turnQuickReplies.concat(quickReplies);
         }
         if (turnFlushTimer) clearTimeout(turnFlushTimer);
-        turnFlushTimer = setTimeout(flushTurnBubble, 900);
+        turnFlushTimer = setTimeout(flushTurnBubble, 250);
       }
 
       const dhlMeta = data && data.data && data.data.dhlMetadata;
